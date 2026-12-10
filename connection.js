@@ -13,15 +13,18 @@ async function token(){
  try{return (await auth.acquireTokenSilent({scopes:SCOPES,account})).accessToken;}
  catch(e){if(e instanceof msal.InteractionRequiredAuthError)throw Error('Your sign-in needs attention. Sign out, then sign in again.');throw e;}
 }
-async function graph(path,options={}){
+async function graph(path,options={},stage='Microsoft request'){
  const response=await fetch('https://graph.microsoft.com/v1.0'+path,{...options,cache:'no-store',headers:{Authorization:'Bearer '+await token(),...options.headers}});
- if(!response.ok){const err=Error('Microsoft request failed');err.status=response.status;throw err;}
+ if(!response.ok){let detail={};try{detail=await response.json();}catch(e){}const err=Error('Microsoft request failed');err.status=response.status;err.code=detail.error?.code||'unknownError';err.stage=stage;throw err;}
  return response.json();
 }
 function explain(error,writing=false){
- if(error.status===403||error.status===401||error.status===404){
+ const diagnostic=error.status?' Details: '+(error.stage||'Microsoft request')+' — HTTP '+error.status+' ('+(error.code||'unknownError')+').':'';
+ if(error.status===401){clearData();gate('Please sign in again','Microsoft did not accept your current sign-in. Sign out and sign in again.'+diagnostic);return;}
+ if(error.status===404){clearData();gate('Unable to find the shared spreadsheet','The link may have changed, or Microsoft may be hiding a file your account cannot access.'+diagnostic);return;}
+ if(error.status===403){
   if(writing&&error.status===403){notice('You do not have permission to save to this spreadsheet. Your edits have not been uploaded. Ask the owner for editing access.');return;}
-  clearData();gate('You do not have access to the data','Microsoft could not grant access to this spreadsheet. Ask the owner to share it with your signed-in Microsoft account, or sign out and use another account.');return;
+  clearData();gate('You do not have access to the data','Microsoft denied the dashboard request. If you can open the spreadsheet in Excel, send the details below to the dashboard owner so the app connection can be checked.'+diagnostic);return;
  }
  if(error.status===412||error.status===409){notice('The spreadsheet changed or is busy. Your edits have not been saved. Export an Excel copy of your edits, then refresh before trying again.');return;}
  const msg=error.status===423?'The spreadsheet is locked. Close it in Excel and try again.':error.status===429?'Microsoft is receiving too many requests. Please wait a moment and try again.':error.status?'Microsoft returned error '+error.status+'. Please try again.':error.message||'The connection failed. Please try again.';
@@ -52,16 +55,20 @@ async function loadRemote(){
  setBusy(true);
  try{
   clearData();gate('Loading spreadsheet…','Checking access with Microsoft.');
-  const meta=await graph('/shares/'+shareId+'/driveItem');
+  // Accept the sharing gesture for this signed-in user before requesting file data.
+  // The sharing link's existing permissions remain the authority for access.
+  const shared=await graph('/shares/'+shareId+'/driveItem',{headers:{Prefer:'redeemSharingLink'}},'Opening the shared spreadsheet');
+  const meta=shared.remoteItem||shared;
   if(!meta.file||!meta.name.toLowerCase().endsWith('.xlsx'))throw Error('The linked file must be an .xlsx workbook.');
   if(meta.size>10*1024*1024)throw Error('This dashboard supports inventory workbooks up to 10 MB.');
   if(!meta.eTag||!meta.parentReference?.driveId)throw Error('Microsoft did not return the file information needed for saving.');
   drivePath='/drives/'+encodeURIComponent(meta.parentReference.driveId)+'/items/'+encodeURIComponent(meta.id);
-  const download=meta['@microsoft.graph.downloadUrl'];if(!download)throw Error('Microsoft did not provide a download link.');
+  const download=meta['@microsoft.graph.downloadUrl']||shared['@microsoft.graph.downloadUrl'];if(!download)throw Error('Microsoft did not provide a download link.');
   const response=await fetch(download,{cache:'no-store'});if(!response.ok)throw Error('The spreadsheet download failed. Refresh and try again.');
   const book=XLSX.read(await response.arrayBuffer(),{type:'array',cellStyles:true,cellNF:true});
   const inventory=parseInventory(book);
-  const after=await graph(drivePath);
+  const afterRaw=await graph('/shares/'+shareId+'/driveItem',{},'Checking the shared spreadsheet version');
+  const after=afterRaw.remoteItem||afterRaw;
   if(after.eTag!==meta.eTag)throw Error('The spreadsheet changed while loading. Please try again.');
   workbook=book;sheetName=inventory.name;version=meta.eTag;items=inventory.parsed;dirty=false;ready=true;
   const actualRooms=[...new Set([...rooms,...items.map(x=>x.room)])];$('room').innerHTML=opts(['All rooms',...actualRooms]);
@@ -97,11 +104,12 @@ async function saveRemote(){
  if(!dirty){notice('No unsaved changes.');return;}
  setBusy(true);
  try{
-  const latest=await graph(drivePath);
+  const latestRaw=await graph('/shares/'+shareId+'/driveItem',{},'Checking the spreadsheet before saving');
+  const latest=latestRaw.remoteItem||latestRaw;
   if(latest.eTag!==version){const e=Error();e.status=412;throw e;}
   const next=updatedWorkbook(),bytes=new Uint8Array(XLSX.write(next,{bookType:'xlsx',type:'array',cellStyles:true}));
   // Upload sessions explicitly support an If-Match precondition.
-  const session=await graph(drivePath+'/createUploadSession',{method:'POST',headers:{'Content-Type':'application/json','If-Match':version},body:JSON.stringify({item:{'@microsoft.graph.conflictBehavior':'replace'}})});
+  const session=await graph(drivePath+'/createUploadSession',{method:'POST',headers:{'Content-Type':'application/json','If-Match':version},body:JSON.stringify({item:{'@microsoft.graph.conflictBehavior':'replace'}})},'Starting the spreadsheet save');
   const chunk=3276800;let result;
   for(let offset=0;offset<bytes.length;offset+=chunk){
    const end=Math.min(offset+chunk,bytes.length),response=await fetch(session.uploadUrl,{method:'PUT',headers:{'Content-Type':'application/octet-stream','Content-Range':'bytes '+offset+'-'+(end-1)+'/'+bytes.length},body:bytes.slice(offset,end)});
