@@ -198,9 +198,8 @@ async function initialize(){
  try{
   if(typeof msal==='undefined'||typeof XLSX==='undefined')throw Error('A required library could not load. Check your connection and refresh.');
   auth=new msal.PublicClientApplication({auth:{clientId:'958f3b05-84ad-439b-af6f-9dc17c073130',authority:'https://login.microsoftonline.com/common',redirectUri:REDIRECT_URI},cache:{cacheLocation:'sessionStorage'}});
-  await auth.$('saveSpreadsheetButton').onclick=()=>saveRemote();
-initialize();
+  await auth.initialize();
  }catch(e){gate('Unable to start dashboard',e.message);$('signin').disabled=true;}
 }
+$('saveSpreadsheetButton').onclick=()=>saveRemote();
 initialize();
-
